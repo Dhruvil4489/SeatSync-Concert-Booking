@@ -8,7 +8,11 @@ public sealed record EventDto(
     string Description,
     long StartingPriceInPaise,
     int TotalSeats,
-    int AvailableSeats
+    int AvailableSeats,
+    string City = "Bengaluru",
+    string Artists = "Aether Pulse • Kairo & The Neon Ensemble • DJ Zara Voss",
+    string GatesOpenTime = "6:00 PM IST",
+    string EventTimeLabel = "7:30 PM IST"
 );
 
 public sealed record SeatDto(
@@ -28,12 +32,23 @@ public sealed record SeatsResponseDto(
     List<SeatDto> Seats
 );
 
+public sealed record CustomerDetailsDto(
+    string FullName,
+    string Email,
+    string PhoneCountryCode,
+    string PhoneNumber,
+    string PhoneNormalized,
+    string MaskedPhone
+);
+
 public sealed record ReservationSeatDto(
     string SeatId,
     string SeatNumber,
     string RowNumber,
     string Section,
-    long PriceInPaise
+    long PriceInPaise,
+    string? TicketReference = null,
+    string? AttendeeName = null
 );
 
 public sealed record ReservationDto(
@@ -47,7 +62,8 @@ public sealed record ReservationDto(
     string ExpiresAtUtc,
     string ServerTimeUtc,
     long TotalAmountInPaise,
-    List<ReservationSeatDto> Seats
+    List<ReservationSeatDto> Seats,
+    CustomerDetailsDto? Customer = null
 );
 
 public sealed record BookingDto(
@@ -62,7 +78,11 @@ public sealed record BookingDto(
     string Status,
     string PaymentStatus,
     string CreatedAtUtc,
-    List<ReservationSeatDto> Seats
+    List<ReservationSeatDto> Seats,
+    CustomerDetailsDto? Customer = null,
+    string? PaymentMethod = null,
+    string? QrCodeSvg = null,
+    string City = "Bengaluru"
 );
 
 public sealed record PaymentResultDto(
@@ -84,5 +104,9 @@ public sealed record SystemStatusDto(
     int ActiveReservations,
     int ExpiredReservations,
     int ConfirmedBookings,
-    string ServerTimeUtc
+    string ServerTimeUtc,
+    int TotalSeats = 0,
+    int SuccessfulPayments = 0,
+    string DatabaseStatus = "connected",
+    string BackendStatus = "healthy"
 );

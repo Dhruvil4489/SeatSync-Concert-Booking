@@ -1,9 +1,12 @@
 using Microsoft.AspNetCore.Diagnostics;
+using QuestPDF.Infrastructure;
 using SeatSync.Api.BackgroundServices;
 using SeatSync.Api.Data;
 using SeatSync.Api.Endpoints;
 using SeatSync.Api.Models;
 using SeatSync.Api.Services;
+
+QuestPDF.Settings.License = LicenseType.Community;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -11,6 +14,7 @@ builder.Services.Configure<ReservationOptions>(
     builder.Configuration.GetSection(ReservationOptions.SectionName));
 
 builder.Services.AddSingleton<SqliteDbContext>();
+builder.Services.AddSingleton<TicketDocumentService>();
 builder.Services.AddSingleton<BookingService>();
 builder.Services.AddHostedService<ReservationExpiryWorker>();
 
@@ -30,7 +34,7 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
-// Initialize SQLite schema and seed concert data before serving requests.
+// Initialize SQLite schema, apply additive migrations, and seed concert data before serving requests.
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<SqliteDbContext>();

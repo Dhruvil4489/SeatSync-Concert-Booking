@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
 using SeatSync.Api.Data;
@@ -22,20 +23,25 @@ public sealed record ServiceResult<T>(
         new(false, statusCode, default, new ApiErrorResponse(message, code, details));
 }
 
+public sealed record TicketPdfResult(string BookingReference, byte[] PdfBytes);
+
 public sealed class BookingService
 {
     private const string UtcFormat = "yyyy-MM-ddTHH:mm:ss.fffZ";
     private readonly SqliteDbContext _db;
     private readonly ReservationOptions _options;
+    private readonly TicketDocumentService _ticketDocs;
     private readonly ILogger<BookingService> _logger;
 
     public BookingService(
         SqliteDbContext db,
         IOptions<ReservationOptions> options,
+        TicketDocumentService ticketDocs,
         ILogger<BookingService> logger)
     {
         _db = db;
         _options = options.Value;
+        _ticketDocs = ticketDocs;
         _logger = logger;
     }
 
@@ -265,7 +271,6 @@ public sealed class BookingService
 
                 await EnsureSessionExistsAsync(conn, sessionId, nowUtc, innerCt);
 
-                // Verify event exists
                 string? eventName = null;
                 string? venue = null;
                 string? eventDate = null;
@@ -293,7 +298,6 @@ public sealed class BookingService
                 // Release any overdue holds inside the same write transaction before checking seat availability.
                 await ExpireOverdueReservationsInternalAsync(conn, nowUtc, innerCt);
 
-                // Fetch all requested seats inside the serialized write transaction.
                 var seats = new List<(string Id, string EventId, string SeatNumber, string RowNumber, string Section, long PriceInPaise, string Status)>();
                 await using (var fetchCmd = conn.CreateCommand())
                 {
@@ -334,9 +338,12 @@ public sealed class BookingService
 
                 if (unavailableSeats.Count > 0)
                 {
+                    var label = unavailableSeats.Count == 1
+                        ? $"Seat {unavailableSeats[0]} was just reserved by another customer. Please select another available seat."
+                        : $"Seats {string.Join(", ", unavailableSeats)} were just reserved by another customer. Please select other available seats.";
                     return ServiceResult<ReservationDto>.Fail(
                         StatusCodes.Status409Conflict,
-                        $"Seat(s) {string.Join(", ", unavailableSeats)} are no longer available. Availability has been refreshed.",
+                        label,
                         "SEATS_UNAVAILABLE",
                         new { unavailableSeats });
                 }
@@ -378,7 +385,6 @@ public sealed class BookingService
                     }
                 }
 
-                // Conditional atomic update verifies every seat is still AVAILABLE for this event.
                 int updatedRows;
                 await using (var updateCmd = conn.CreateCommand())
                 {
@@ -419,6 +425,104 @@ public sealed class BookingService
                 );
 
                 return ServiceResult<ReservationDto>.Ok(dto, StatusCodes.Status201Created);
+            }, innerCt);
+        }, ct);
+    }
+
+    public async Task<ServiceResult<ReservationDto>> UpdateReservationCustomerAsync(
+        string reservationId,
+        string sessionId,
+        CustomerDetailsInput input,
+        CancellationToken ct = default)
+    {
+        if (!IsValidSessionId(sessionId))
+        {
+            return ServiceResult<ReservationDto>.Fail(
+                StatusCodes.Status400BadRequest,
+                "A valid X-Session-Id header is required.",
+                "INVALID_SESSION");
+        }
+
+        var validation = CustomerValidator.Validate(input);
+        if (!validation.IsValid || validation.Normalized is null)
+        {
+            return ServiceResult<ReservationDto>.Fail(
+                StatusCodes.Status400BadRequest,
+                validation.Error ?? "Invalid customer details.",
+                "INVALID_CUSTOMER_DETAILS");
+        }
+
+        var customer = validation.Normalized;
+        var attendeeJson = validation.AttendeeNames.Count > 0
+            ? JsonSerializer.Serialize(validation.AttendeeNames)
+            : null;
+
+        return await SqliteDbContext.ExecuteWriteWithRetryAsync(async innerCt =>
+        {
+            await using var conn = await _db.OpenConnectionAsync(innerCt);
+            return await SqliteDbContext.ExecuteImmediateTransactionAsync(conn, async () =>
+            {
+                var nowUtc = FormatUtc(DateTimeOffset.UtcNow);
+                await ExpireOverdueReservationsInternalAsync(conn, nowUtc, innerCt);
+
+                var loaded = await LoadReservationWithOwnerAsync(conn, reservationId, innerCt);
+                if (loaded is null)
+                {
+                    return ServiceResult<ReservationDto>.Fail(
+                        StatusCodes.Status404NotFound,
+                        "Reservation not found.",
+                        "RESERVATION_NOT_FOUND");
+                }
+
+                if (!string.Equals(loaded.Value.SessionId, sessionId, StringComparison.Ordinal))
+                {
+                    return ServiceResult<ReservationDto>.Fail(
+                        StatusCodes.Status403Forbidden,
+                        "You do not have permission to modify this reservation.",
+                        "FORBIDDEN_RESERVATION");
+                }
+
+                var current = loaded.Value.Dto;
+                if (current.Status == "EXPIRED")
+                {
+                    return ServiceResult<ReservationDto>.Fail(
+                        StatusCodes.Status410Gone,
+                        "Your seat reservation has expired and the seats were released. Please select seats again.",
+                        "RESERVATION_EXPIRED");
+                }
+
+                if (current.Status != "ACTIVE")
+                {
+                    return ServiceResult<ReservationDto>.Fail(
+                        StatusCodes.Status409Conflict,
+                        $"Reservation cannot be updated in status '{current.Status}'.",
+                        "RESERVATION_NOT_ACTIVE");
+                }
+
+                await using (var updateCmd = conn.CreateCommand())
+                {
+                    updateCmd.CommandText = """
+                        UPDATE Reservations
+                        SET CustomerName = @name,
+                            CustomerEmail = @email,
+                            CustomerPhoneCountryCode = @code,
+                            CustomerPhoneNumber = @phone,
+                            CustomerPhoneNormalized = @norm,
+                            AttendeeNamesJson = @attendees
+                        WHERE Id = @id AND Status = 'ACTIVE';
+                        """;
+                    updateCmd.Parameters.AddWithValue("@id", reservationId);
+                    updateCmd.Parameters.AddWithValue("@name", customer.FullName);
+                    updateCmd.Parameters.AddWithValue("@email", customer.Email);
+                    updateCmd.Parameters.AddWithValue("@code", customer.PhoneCountryCode);
+                    updateCmd.Parameters.AddWithValue("@phone", customer.PhoneNumber);
+                    updateCmd.Parameters.AddWithValue("@norm", customer.PhoneNormalized);
+                    updateCmd.Parameters.AddWithValue("@attendees", (object?)attendeeJson ?? DBNull.Value);
+                    await updateCmd.ExecuteNonQueryAsync(innerCt);
+                }
+
+                var reloaded = await LoadReservationWithOwnerAsync(conn, reservationId, innerCt);
+                return ServiceResult<ReservationDto>.Ok(reloaded!.Value.Dto);
             }, innerCt);
         }, ct);
     }
@@ -569,8 +673,31 @@ public sealed class BookingService
                 "INVALID_IDEMPOTENCY_KEY");
         }
 
+        CustomerDetailsDto? validatedRequestCustomer = null;
+        Dictionary<string, string>? requestAttendees = null;
+        if (request.Customer is not null)
+        {
+            var customerValidation = CustomerValidator.Validate(request.Customer);
+            if (!customerValidation.IsValid || customerValidation.Normalized is null)
+            {
+                return ServiceResult<PaymentResultDto>.Fail(
+                    StatusCodes.Status400BadRequest,
+                    customerValidation.Error ?? "Invalid customer details.",
+                    "INVALID_CUSTOMER_DETAILS");
+            }
+            validatedRequestCustomer = customerValidation.Normalized;
+            requestAttendees = customerValidation.AttendeeNames;
+        }
+
         var idempotencyKey = request.IdempotencyKey.Trim();
         var requestHash = ComputeRequestHash(sessionId, reservationId, request.SimulateFailure);
+        var paymentMethod = string.IsNullOrWhiteSpace(request.PaymentMethod)
+            ? "Simulated UPI Instant Pay"
+            : request.PaymentMethod.Trim();
+        if (paymentMethod.Length > 80)
+        {
+            paymentMethod = paymentMethod[..80];
+        }
 
         return await SqliteDbContext.ExecuteWriteWithRetryAsync(async innerCt =>
         {
@@ -734,6 +861,9 @@ public sealed class BookingService
                         "PAYMENT_FAILED");
                 }
 
+                // Resolve customer snapshot (explicit payment payload overrides draft on reservation)
+                var customerSnapshot = validatedRequestCustomer ?? reservation.Customer;
+
                 // 6. Atomically create booking, booking seats, succeeded payment, mark seats SOLD, confirm reservation
                 var bookingId = $"bkg_{Guid.NewGuid():N}"[..20];
                 var paymentIdNew = $"pay_{Guid.NewGuid():N}"[..20];
@@ -742,8 +872,14 @@ public sealed class BookingService
                 await using (var bkgCmd = conn.CreateCommand())
                 {
                     bkgCmd.CommandText = """
-                        INSERT INTO Bookings (Id, ReservationId, SessionId, EventId, TotalAmountInPaise, BookingReference, CreatedAt)
-                        VALUES (@id, @resId, @sessionId, @eventId, @total, @ref, @createdAt);
+                        INSERT INTO Bookings (
+                            Id, ReservationId, SessionId, EventId, TotalAmountInPaise, BookingReference, CreatedAt,
+                            CustomerName, CustomerEmail, CustomerPhoneCountryCode, CustomerPhoneNumber, CustomerPhoneNormalized, PaymentMethod
+                        )
+                        VALUES (
+                            @id, @resId, @sessionId, @eventId, @total, @ref, @createdAt,
+                            @cName, @cEmail, @cCode, @cPhone, @cNorm, @payMethod
+                        );
                         """;
                     bkgCmd.Parameters.AddWithValue("@id", bookingId);
                     bkgCmd.Parameters.AddWithValue("@resId", reservationId);
@@ -752,25 +888,53 @@ public sealed class BookingService
                     bkgCmd.Parameters.AddWithValue("@total", reservation.TotalAmountInPaise);
                     bkgCmd.Parameters.AddWithValue("@ref", bookingReference);
                     bkgCmd.Parameters.AddWithValue("@createdAt", nowUtc);
+                    bkgCmd.Parameters.AddWithValue("@cName", (object?)customerSnapshot?.FullName ?? DBNull.Value);
+                    bkgCmd.Parameters.AddWithValue("@cEmail", (object?)customerSnapshot?.Email ?? DBNull.Value);
+                    bkgCmd.Parameters.AddWithValue("@cCode", (object?)customerSnapshot?.PhoneCountryCode ?? DBNull.Value);
+                    bkgCmd.Parameters.AddWithValue("@cPhone", (object?)customerSnapshot?.PhoneNumber ?? DBNull.Value);
+                    bkgCmd.Parameters.AddWithValue("@cNorm", (object?)customerSnapshot?.PhoneNormalized ?? DBNull.Value);
+                    bkgCmd.Parameters.AddWithValue("@payMethod", paymentMethod);
                     await bkgCmd.ExecuteNonQueryAsync(innerCt);
                 }
 
+                var confirmedSeats = new List<ReservationSeatDto>(reservation.Seats.Count);
                 await using (var bsCmd = conn.CreateCommand())
                 {
                     bsCmd.CommandText = """
-                        INSERT INTO BookingSeats (BookingId, EventId, SeatId)
-                        VALUES (@bookingId, @eventId, @seatId);
+                        INSERT INTO BookingSeats (BookingId, EventId, SeatId, TicketReference, AttendeeName)
+                        VALUES (@bookingId, @eventId, @seatId, @ticketRef, @attendee);
                         """;
                     var pBkg = bsCmd.Parameters.Add("@bookingId", SqliteType.Text);
                     var pEvt = bsCmd.Parameters.Add("@eventId", SqliteType.Text);
                     var pSeat = bsCmd.Parameters.Add("@seatId", SqliteType.Text);
+                    var pTicketRef = bsCmd.Parameters.Add("@ticketRef", SqliteType.Text);
+                    var pAttendee = bsCmd.Parameters.Add("@attendee", SqliteType.Text);
 
                     foreach (var seat in reservation.Seats)
                     {
+                        var ticketRef = $"{bookingReference}-{seat.SeatNumber}";
+                        string? attendee = null;
+                        if (requestAttendees is not null && requestAttendees.TryGetValue(seat.SeatId, out var reqAtt))
+                        {
+                            attendee = reqAtt;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(seat.AttendeeName))
+                        {
+                            attendee = seat.AttendeeName;
+                        }
+
                         pBkg.Value = bookingId;
                         pEvt.Value = reservation.EventId;
                         pSeat.Value = seat.SeatId;
+                        pTicketRef.Value = ticketRef;
+                        pAttendee.Value = (object?)attendee ?? DBNull.Value;
                         await bsCmd.ExecuteNonQueryAsync(innerCt);
+
+                        confirmedSeats.Add(seat with
+                        {
+                            TicketReference = ticketRef,
+                            AttendeeName = attendee
+                        });
                     }
                 }
 
@@ -837,7 +1001,10 @@ public sealed class BookingService
                     Status: "CONFIRMED",
                     PaymentStatus: "SUCCEEDED",
                     CreatedAtUtc: nowUtc,
-                    Seats: reservation.Seats
+                    Seats: confirmedSeats,
+                    Customer: customerSnapshot,
+                    PaymentMethod: paymentMethod,
+                    QrCodeSvg: _ticketDocs.GenerateQrSvg(bookingReference)
                 );
 
                 return ServiceResult<PaymentResultDto>.Ok(new PaymentResultDto(
@@ -882,7 +1049,13 @@ public sealed class BookingService
                     e.Venue,
                     e.EventDate,
                     b.TotalAmountInPaise,
-                    b.CreatedAt
+                    b.CreatedAt,
+                    b.CustomerName,
+                    b.CustomerEmail,
+                    b.CustomerPhoneCountryCode,
+                    b.CustomerPhoneNumber,
+                    b.CustomerPhoneNormalized,
+                    b.PaymentMethod
                 FROM Bookings b
                 INNER JOIN Events e ON e.Id = b.EventId
                 WHERE b.SessionId = @sessionId
@@ -893,9 +1066,13 @@ public sealed class BookingService
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
+                var bookingRef = reader.GetString(1);
+                var customer = ReadCustomerFromReader(reader, startCol: 9);
+                var paymentMethod = reader.IsDBNull(14) ? null : reader.GetString(14);
+
                 bookings.Add(new BookingDto(
                     Id: reader.GetString(0),
-                    BookingReference: reader.GetString(1),
+                    BookingReference: bookingRef,
                     ReservationId: reader.GetString(2),
                     EventId: reader.GetString(3),
                     EventName: reader.GetString(4),
@@ -905,7 +1082,10 @@ public sealed class BookingService
                     Status: "CONFIRMED",
                     PaymentStatus: "SUCCEEDED",
                     CreatedAtUtc: reader.GetString(8),
-                    Seats: new List<ReservationSeatDto>()
+                    Seats: new List<ReservationSeatDto>(),
+                    Customer: customer,
+                    PaymentMethod: paymentMethod,
+                    QrCodeSvg: _ticketDocs.GenerateQrSvg(bookingRef)
                 ));
             }
         }
@@ -917,6 +1097,58 @@ public sealed class BookingService
         }
 
         return ServiceResult<List<BookingDto>>.Ok(bookings);
+    }
+
+    public async Task<ServiceResult<TicketPdfResult>> GetBookingTicketPdfAsync(
+        string bookingId,
+        string sessionId,
+        CancellationToken ct = default)
+    {
+        if (!IsValidSessionId(sessionId))
+        {
+            return ServiceResult<TicketPdfResult>.Fail(
+                StatusCodes.Status400BadRequest,
+                "A valid X-Session-Id header is required.",
+                "INVALID_SESSION");
+        }
+
+        await using var conn = await _db.OpenConnectionAsync(ct);
+
+        string? ownerSessionId = null;
+        await using (var ownerCmd = conn.CreateCommand())
+        {
+            ownerCmd.CommandText = "SELECT SessionId FROM Bookings WHERE Id = @id;";
+            ownerCmd.Parameters.AddWithValue("@id", bookingId);
+            ownerSessionId = (string?)await ownerCmd.ExecuteScalarAsync(ct);
+        }
+
+        if (ownerSessionId is null)
+        {
+            return ServiceResult<TicketPdfResult>.Fail(
+                StatusCodes.Status404NotFound,
+                "Booking not found.",
+                "BOOKING_NOT_FOUND");
+        }
+
+        if (!string.Equals(ownerSessionId, sessionId, StringComparison.Ordinal))
+        {
+            return ServiceResult<TicketPdfResult>.Fail(
+                StatusCodes.Status403Forbidden,
+                "You do not have permission to download this ticket.",
+                "FORBIDDEN_BOOKING");
+        }
+
+        var booking = await LoadBookingByIdAsync(conn, bookingId, ct);
+        if (booking is null)
+        {
+            return ServiceResult<TicketPdfResult>.Fail(
+                StatusCodes.Status404NotFound,
+                "Booking not found.",
+                "BOOKING_NOT_FOUND");
+        }
+
+        var pdfBytes = _ticketDocs.GenerateTicketPdf(booking);
+        return ServiceResult<TicketPdfResult>.Ok(new TicketPdfResult(booking.BookingReference, pdfBytes));
     }
 
     public async Task<SystemStatusDto> GetSystemStatusAsync(CancellationToken ct = default)
@@ -932,7 +1164,9 @@ public sealed class BookingService
                 (SELECT COUNT(1) FROM Seats WHERE Status = 'SOLD'),
                 (SELECT COUNT(1) FROM Reservations WHERE Status = 'ACTIVE'),
                 (SELECT COUNT(1) FROM Reservations WHERE Status = 'EXPIRED'),
-                (SELECT COUNT(1) FROM Bookings);
+                (SELECT COUNT(1) FROM Bookings),
+                (SELECT COUNT(1) FROM Seats),
+                (SELECT COUNT(1) FROM Payments WHERE Status = 'SUCCEEDED');
             """;
 
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -945,7 +1179,11 @@ public sealed class BookingService
             ActiveReservations: reader.GetInt32(3),
             ExpiredReservations: reader.GetInt32(4),
             ConfirmedBookings: reader.GetInt32(5),
-            ServerTimeUtc: FormatUtc(DateTimeOffset.UtcNow)
+            ServerTimeUtc: FormatUtc(DateTimeOffset.UtcNow),
+            TotalSeats: reader.GetInt32(6),
+            SuccessfulPayments: reader.GetInt32(7),
+            DatabaseStatus: "connected",
+            BackendStatus: "healthy"
         );
     }
 
@@ -1007,7 +1245,6 @@ public sealed class BookingService
 
             if (updatedRes == 1)
             {
-                // Release ONLY seats currently HELD by this exact reservation; never touch SOLD or newer holds.
                 await using var releaseCmd = conn.CreateCommand();
                 releaseCmd.CommandText = """
                     UPDATE Seats
@@ -1059,6 +1296,8 @@ public sealed class BookingService
         string? createdAt = null;
         string? expiresAt = null;
         long total = 0;
+        CustomerDetailsDto? customer = null;
+        Dictionary<string, string>? attendeeMap = null;
 
         await using (var cmd = conn.CreateCommand())
         {
@@ -1072,7 +1311,13 @@ public sealed class BookingService
                     r.Status,
                     r.CreatedAt,
                     r.ExpiresAt,
-                    r.TotalAmountInPaise
+                    r.TotalAmountInPaise,
+                    r.CustomerName,
+                    r.CustomerEmail,
+                    r.CustomerPhoneCountryCode,
+                    r.CustomerPhoneNumber,
+                    r.CustomerPhoneNormalized,
+                    r.AttendeeNamesJson
                 FROM Reservations r
                 INNER JOIN Events e ON e.Id = r.EventId
                 WHERE r.Id = @id;
@@ -1094,6 +1339,20 @@ public sealed class BookingService
             createdAt = reader.GetString(6);
             expiresAt = reader.GetString(7);
             total = reader.GetInt64(8);
+            customer = ReadCustomerFromReader(reader, startCol: 9);
+
+            if (!reader.IsDBNull(14))
+            {
+                var rawJson = reader.GetString(14);
+                try
+                {
+                    attendeeMap = JsonSerializer.Deserialize<Dictionary<string, string>>(rawJson);
+                }
+                catch
+                {
+                    attendeeMap = null;
+                }
+            }
         }
 
         var seats = new List<ReservationSeatDto>();
@@ -1111,12 +1370,18 @@ public sealed class BookingService
             await using var reader = await seatCmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
+                var seatId = reader.GetString(0);
+                string? attendee = null;
+                attendeeMap?.TryGetValue(seatId, out attendee);
+
                 seats.Add(new ReservationSeatDto(
-                    SeatId: reader.GetString(0),
+                    SeatId: seatId,
                     SeatNumber: reader.GetString(1),
                     RowNumber: reader.GetString(2),
                     Section: reader.GetString(3),
-                    PriceInPaise: reader.GetInt64(4)
+                    PriceInPaise: reader.GetInt64(4),
+                    TicketReference: null,
+                    AttendeeName: attendee
                 ));
             }
         }
@@ -1132,13 +1397,14 @@ public sealed class BookingService
             ExpiresAtUtc: expiresAt!,
             ServerTimeUtc: FormatUtc(DateTimeOffset.UtcNow),
             TotalAmountInPaise: total,
-            Seats: seats
+            Seats: seats,
+            Customer: customer
         );
 
         return (sessionId!, dto);
     }
 
-    private static async Task<BookingDto?> LoadBookingByIdAsync(
+    private async Task<BookingDto?> LoadBookingByIdAsync(
         SqliteConnection conn,
         string bookingId,
         CancellationToken ct)
@@ -1156,7 +1422,13 @@ public sealed class BookingService
                     e.Venue,
                     e.EventDate,
                     b.TotalAmountInPaise,
-                    b.CreatedAt
+                    b.CreatedAt,
+                    b.CustomerName,
+                    b.CustomerEmail,
+                    b.CustomerPhoneCountryCode,
+                    b.CustomerPhoneNumber,
+                    b.CustomerPhoneNormalized,
+                    b.PaymentMethod
                 FROM Bookings b
                 INNER JOIN Events e ON e.Id = b.EventId
                 WHERE b.Id = @id;
@@ -1166,9 +1438,13 @@ public sealed class BookingService
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             if (await reader.ReadAsync(ct))
             {
+                var bookingRef = reader.GetString(1);
+                var customer = ReadCustomerFromReader(reader, startCol: 9);
+                var paymentMethod = reader.IsDBNull(14) ? null : reader.GetString(14);
+
                 booking = new BookingDto(
                     Id: reader.GetString(0),
-                    BookingReference: reader.GetString(1),
+                    BookingReference: bookingRef,
                     ReservationId: reader.GetString(2),
                     EventId: reader.GetString(3),
                     EventName: reader.GetString(4),
@@ -1178,7 +1454,10 @@ public sealed class BookingService
                     Status: "CONFIRMED",
                     PaymentStatus: "SUCCEEDED",
                     CreatedAtUtc: reader.GetString(8),
-                    Seats: new List<ReservationSeatDto>()
+                    Seats: new List<ReservationSeatDto>(),
+                    Customer: customer,
+                    PaymentMethod: paymentMethod,
+                    QrCodeSvg: _ticketDocs.GenerateQrSvg(bookingRef)
                 );
             }
         }
@@ -1201,7 +1480,7 @@ public sealed class BookingService
         var seats = new List<ReservationSeatDto>();
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT s.Id, s.SeatNumber, s.RowNumber, s.Section, s.PriceInPaise
+            SELECT s.Id, s.SeatNumber, s.RowNumber, s.Section, s.PriceInPaise, bs.TicketReference, bs.AttendeeName
             FROM BookingSeats bs
             INNER JOIN Seats s ON s.Id = bs.SeatId
             WHERE bs.BookingId = @bookingId
@@ -1217,10 +1496,35 @@ public sealed class BookingService
                 SeatNumber: reader.GetString(1),
                 RowNumber: reader.GetString(2),
                 Section: reader.GetString(3),
-                PriceInPaise: reader.GetInt64(4)
+                PriceInPaise: reader.GetInt64(4),
+                TicketReference: reader.IsDBNull(5) ? null : reader.GetString(5),
+                AttendeeName: reader.IsDBNull(6) ? null : reader.GetString(6)
             ));
         }
         return seats;
+    }
+
+    private static CustomerDetailsDto? ReadCustomerFromReader(SqliteDataReader reader, int startCol)
+    {
+        if (reader.IsDBNull(startCol))
+        {
+            return null;
+        }
+
+        var name = reader.GetString(startCol);
+        var email = reader.IsDBNull(startCol + 1) ? string.Empty : reader.GetString(startCol + 1);
+        var code = reader.IsDBNull(startCol + 2) ? "+91" : reader.GetString(startCol + 2);
+        var phone = reader.IsDBNull(startCol + 3) ? string.Empty : reader.GetString(startCol + 3);
+        var normalized = reader.IsDBNull(startCol + 4) ? $"{code}{phone}" : reader.GetString(startCol + 4);
+
+        return new CustomerDetailsDto(
+            FullName: name,
+            Email: email,
+            PhoneCountryCode: code,
+            PhoneNumber: phone,
+            PhoneNormalized: normalized,
+            MaskedPhone: CustomerValidator.MaskPhone(code, phone)
+        );
     }
 
     private static List<string> BuildInClauseParameters(SqliteCommand cmd, string prefix, IReadOnlyList<string> values)

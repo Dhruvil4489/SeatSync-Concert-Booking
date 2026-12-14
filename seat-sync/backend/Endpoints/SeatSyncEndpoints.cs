@@ -60,6 +60,23 @@ public static class SeatSyncEndpoints
             return ToHttpResult(result);
         });
 
+        api.MapPut("/reservations/{reservationId}/customer", async (
+            string reservationId,
+            CustomerDetailsInput? request,
+            HttpRequest httpRequest,
+            BookingService bookingService,
+            CancellationToken ct) =>
+        {
+            if (request is null)
+            {
+                return Results.BadRequest(new ApiErrorResponse("Customer details payload is required.", "INVALID_REQUEST"));
+            }
+
+            var sessionId = httpRequest.Headers[SessionHeader].FirstOrDefault() ?? string.Empty;
+            var result = await bookingService.UpdateReservationCustomerAsync(reservationId, sessionId, request, ct);
+            return ToHttpResult(result);
+        });
+
         api.MapGet("/reservations/{reservationId}", async (
             string reservationId,
             HttpRequest httpRequest,
@@ -107,6 +124,23 @@ public static class SeatSyncEndpoints
             var sessionId = httpRequest.Headers[SessionHeader].FirstOrDefault() ?? string.Empty;
             var result = await bookingService.GetBookingsForSessionAsync(sessionId, ct);
             return ToHttpResult(result);
+        });
+
+        api.MapGet("/bookings/{bookingId}/ticket", async (
+            string bookingId,
+            HttpRequest httpRequest,
+            BookingService bookingService,
+            CancellationToken ct) =>
+        {
+            var sessionId = httpRequest.Headers[SessionHeader].FirstOrDefault() ?? string.Empty;
+            var result = await bookingService.GetBookingTicketPdfAsync(bookingId, sessionId, ct);
+            if (!result.IsSuccess || result.Value is null)
+            {
+                return Results.Json(result.Error, statusCode: result.StatusCode);
+            }
+
+            var fileName = $"SeatSync-Ticket-{result.Value.BookingReference}.pdf";
+            return Results.File(result.Value.PdfBytes, "application/pdf", fileName);
         });
 
         api.MapGet("/system/status", async (BookingService bookingService, CancellationToken ct) =>

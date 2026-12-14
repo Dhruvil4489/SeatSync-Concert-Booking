@@ -5,10 +5,19 @@ public sealed record CreateReservationRequest(
     List<string>? SeatIds
 );
 
+public sealed record CustomerDetailsInput(
+    string? FullName,
+    string? Email,
+    string? PhoneCountryCode = "+91",
+    string? PhoneNumber = null,
+    Dictionary<string, string>? AttendeeNames = null
+);
+
 public sealed record PayReservationRequest(
     string? IdempotencyKey,
-    string? PaymentMethod = "Simulated UPI / Instant Pay",
-    bool SimulateFailure = false
+    string? PaymentMethod = "Simulated UPI Instant Pay",
+    bool SimulateFailure = false,
+    CustomerDetailsInput? Customer = null
 );
 
 public sealed record ApiErrorResponse(

@@ -83,6 +83,12 @@ public sealed class SqliteDbContext
                         CreatedAt TEXT NOT NULL,
                         ExpiresAt TEXT NOT NULL,
                         TotalAmountInPaise INTEGER NOT NULL CHECK (TotalAmountInPaise > 0),
+                        CustomerName TEXT NULL,
+                        CustomerEmail TEXT NULL,
+                        CustomerPhoneCountryCode TEXT NULL,
+                        CustomerPhoneNumber TEXT NULL,
+                        CustomerPhoneNormalized TEXT NULL,
+                        AttendeeNamesJson TEXT NULL,
                         FOREIGN KEY (SessionId) REFERENCES Sessions(Id),
                         FOREIGN KEY (EventId) REFERENCES Events(Id)
                     );
@@ -118,6 +124,12 @@ public sealed class SqliteDbContext
                         TotalAmountInPaise INTEGER NOT NULL CHECK (TotalAmountInPaise > 0),
                         BookingReference TEXT NOT NULL UNIQUE,
                         CreatedAt TEXT NOT NULL,
+                        CustomerName TEXT NULL,
+                        CustomerEmail TEXT NULL,
+                        CustomerPhoneCountryCode TEXT NULL,
+                        CustomerPhoneNumber TEXT NULL,
+                        CustomerPhoneNormalized TEXT NULL,
+                        PaymentMethod TEXT NULL,
                         FOREIGN KEY (ReservationId) REFERENCES Reservations(Id),
                         FOREIGN KEY (SessionId) REFERENCES Sessions(Id),
                         FOREIGN KEY (EventId) REFERENCES Events(Id)
@@ -127,6 +139,8 @@ public sealed class SqliteDbContext
                         BookingId TEXT NOT NULL,
                         EventId TEXT NOT NULL,
                         SeatId TEXT NOT NULL,
+                        TicketReference TEXT NULL,
+                        AttendeeName TEXT NULL,
                         PRIMARY KEY (BookingId, SeatId),
                         UNIQUE (EventId, SeatId),
                         FOREIGN KEY (BookingId) REFERENCES Bookings(Id) ON DELETE CASCADE,
@@ -162,8 +176,83 @@ public sealed class SqliteDbContext
                 await schemaCmd.ExecuteNonQueryAsync(ct);
             }
 
+            // Safely migrate existing databases without disturbing existing bookings or seats.
+            await ApplyAdditiveMigrationsAsync(conn, ct);
             await SeedConcertDataAsync(conn, ct);
         }, ct);
+    }
+
+    private static async Task ApplyAdditiveMigrationsAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        await EnsureColumnsAsync(conn, "Reservations", new (string Name, string Definition)[]
+        {
+            ("CustomerName", "TEXT NULL"),
+            ("CustomerEmail", "TEXT NULL"),
+            ("CustomerPhoneCountryCode", "TEXT NULL"),
+            ("CustomerPhoneNumber", "TEXT NULL"),
+            ("CustomerPhoneNormalized", "TEXT NULL"),
+            ("AttendeeNamesJson", "TEXT NULL")
+        }, ct);
+
+        await EnsureColumnsAsync(conn, "Bookings", new (string Name, string Definition)[]
+        {
+            ("CustomerName", "TEXT NULL"),
+            ("CustomerEmail", "TEXT NULL"),
+            ("CustomerPhoneCountryCode", "TEXT NULL"),
+            ("CustomerPhoneNumber", "TEXT NULL"),
+            ("CustomerPhoneNormalized", "TEXT NULL"),
+            ("PaymentMethod", "TEXT NULL")
+        }, ct);
+
+        await EnsureColumnsAsync(conn, "BookingSeats", new (string Name, string Definition)[]
+        {
+            ("TicketReference", "TEXT NULL"),
+            ("AttendeeName", "TEXT NULL")
+        }, ct);
+
+        // Backfill TicketReference for any legacy confirmed seats created prior to this migration.
+        await using var backfillCmd = conn.CreateCommand();
+        backfillCmd.CommandText = """
+            UPDATE BookingSeats
+            SET TicketReference = (
+                SELECT b.BookingReference || '-' || s.SeatNumber
+                FROM Bookings b
+                INNER JOIN Seats s ON s.Id = BookingSeats.SeatId
+                WHERE b.Id = BookingSeats.BookingId
+            )
+            WHERE TicketReference IS NULL;
+            """;
+        await backfillCmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task EnsureColumnsAsync(
+        SqliteConnection conn,
+        string tableName,
+        (string Name, string Definition)[] columns,
+        CancellationToken ct)
+    {
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var infoCmd = conn.CreateCommand())
+        {
+            infoCmd.CommandText = $"PRAGMA table_info({tableName});";
+            await using var reader = await infoCmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                existing.Add(reader.GetString(1));
+            }
+        }
+
+        foreach (var (name, def) in columns)
+        {
+            if (existing.Contains(name))
+            {
+                continue;
+            }
+
+            await using var alterCmd = conn.CreateCommand();
+            alterCmd.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {name} {def};";
+            await alterCmd.ExecuteNonQueryAsync(ct);
+        }
     }
 
     private static async Task SeedConcertDataAsync(SqliteConnection conn, CancellationToken ct)

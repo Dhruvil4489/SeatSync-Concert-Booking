@@ -1,4 +1,4 @@
-import { Loader2, Lock, Trash2, AlertTriangle } from 'lucide-react';
+import { Loader2, Lock, Trash2, AlertTriangle, Ticket } from 'lucide-react';
 import { formatINR } from '../services/api';
 
 export function BookingSummary({
@@ -13,7 +13,7 @@ export function BookingSummary({
   const totalInPaise = selectedSeats.reduce((sum, seat) => sum + seat.priceInPaise, 0);
 
   return (
-    <aside className="rounded-2xl border border-white/10 bg-midnight-900/90 p-5 shadow-xl lg:sticky lg:top-24">
+    <aside className="rounded-2xl border border-white/10 bg-midnight-900/90 p-5 shadow-2xl lg:sticky lg:top-24">
       <div className="flex items-center justify-between border-b border-white/10 pb-4">
         <div>
           <h2 className="text-lg font-bold text-white">Booking Summary</h2>
@@ -25,9 +25,9 @@ export function BookingSummary({
           <button
             type="button"
             onClick={onClearSelection}
-            className="text-xs font-medium text-slate-400 hover:text-slate-200 transition"
+            className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs font-medium text-slate-300 hover:bg-white/10 hover:text-white transition"
           >
-            Clear all
+            Clear Selection
           </button>
         )}
       </div>
@@ -44,9 +44,10 @@ export function BookingSummary({
 
       {selectedSeats.length === 0 ? (
         <div className="py-10 text-center">
-          <p className="text-sm font-medium text-slate-300">No seats selected yet</p>
+          <Ticket className="mx-auto h-8 w-8 text-slate-600" />
+          <p className="mt-2.5 text-sm font-semibold text-slate-300">No seats selected yet</p>
           <p className="mt-1 text-xs text-slate-500">
-            Click any green available seat on the map to begin.
+            Click any green available seat on the arena map to lock your spot.
           </p>
         </div>
       ) : (
@@ -86,12 +87,16 @@ export function BookingSummary({
 
       <div className="mt-5 border-t border-white/10 pt-4 space-y-2 text-sm">
         <div className="flex justify-between text-slate-400">
-          <span>Tickets</span>
-          <span>{selectedSeats.length}</span>
+          <span>Tickets Selected</span>
+          <span className="font-mono">{selectedSeats.length} / {maxSeats}</span>
         </div>
-        <div className="flex justify-between text-base font-bold text-white">
+        <div className="flex justify-between text-slate-400">
+          <span>Booking Fees</span>
+          <span className="text-emerald-300 font-medium">₹0 (No extra fees)</span>
+        </div>
+        <div className="flex justify-between pt-1 text-base font-bold text-white">
           <span>Total Amount</span>
-          <span className="font-mono">{formatINR(totalInPaise)}</span>
+          <span className="font-mono text-emerald-300">{formatINR(totalInPaise)}</span>
         </div>
       </div>
 
@@ -99,23 +104,23 @@ export function BookingSummary({
         type="button"
         disabled={selectedSeats.length === 0 || reserving}
         onClick={onReserve}
-        className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-purple-600/25 transition hover:from-purple-500 hover:to-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
+        className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-3 text-sm font-bold text-white shadow-lg shadow-purple-600/30 transition hover:from-purple-500 hover:to-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
       >
         {reserving ? (
           <>
             <Loader2 className="h-4 w-4 animate-spin" />
-            <span>Locking Seats…</span>
+            <span>Locking Seats Atomically…</span>
           </>
         ) : (
           <>
             <Lock className="h-4 w-4" />
-            <span>Reserve Seats</span>
+            <span>Reserve Seats &amp; Checkout</span>
           </>
         )}
       </button>
 
       <p className="mt-3 text-center text-[11px] text-slate-500">
-        Seats are held atomically by the server for 2 minutes while you complete checkout.
+        Authoritative server hold locks seats for 2 minutes while you enter details &amp; pay.
       </p>
     </aside>
   );

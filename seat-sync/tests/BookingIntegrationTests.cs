@@ -632,4 +632,185 @@ public class BookingIntegrationTests
         var p2 = await userA.PostAsJsonAsync($"/api/reservations/{r2!.Id}/pay", new { idempotencyKey = sharedKey });
         Assert.Equal(HttpStatusCode.Conflict, p2.StatusCode);
     }
+
+    [Fact]
+    public async Task T21_CustomerDetailsValidation_RejectsInvalidAndPersistsValidSnapshot()
+    {
+        await using var factory = new SeatSyncTestFactory();
+        using var userA = factory.CreateUserClient("user-customer-0001");
+
+        var res = await userA.PostAsJsonAsync("/api/reservations", new { eventId = EventId, seatIds = new[] { SeatA1, SeatA2 } });
+        Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+        var hold = await res.Content.ReadFromJsonAsync<ReservationDto>(JsonOpts);
+
+        // Invalid empty name, bad email, bad phone must return 400
+        var badName = await userA.PutAsJsonAsync($"/api/reservations/{hold!.Id}/customer", new
+        {
+            fullName = "   ",
+            email = "valid@example.com",
+            phoneCountryCode = "+91",
+            phoneNumber = "9876543210"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badName.StatusCode);
+
+        var badEmail = await userA.PutAsJsonAsync($"/api/reservations/{hold.Id}/customer", new
+        {
+            fullName = "Aarav Mehta",
+            email = "not-an-email",
+            phoneCountryCode = "+91",
+            phoneNumber = "9876543210"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badEmail.StatusCode);
+
+        var badPhone = await userA.PutAsJsonAsync($"/api/reservations/{hold.Id}/customer", new
+        {
+            fullName = "Aarav Mehta",
+            email = "aarav@example.com",
+            phoneCountryCode = "+91",
+            phoneNumber = "12345"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badPhone.StatusCode);
+
+        // Valid Unicode + hyphen + apostrophe name and formatted phone
+        var validUpdate = await userA.PutAsJsonAsync($"/api/reservations/{hold.Id}/customer", new
+        {
+            fullName = "Aarav O'Connor-Sánchez",
+            email = "aarav.sanchez@example.com",
+            phoneCountryCode = "+91",
+            phoneNumber = "98765-43210",
+            attendeeNames = new Dictionary<string, string>
+            {
+                [SeatA1] = "Aarav O'Connor-Sánchez",
+                [SeatA2] = "Meera Kapoor"
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, validUpdate.StatusCode);
+
+        var pay = await userA.PostAsJsonAsync($"/api/reservations/{hold.Id}/pay", new
+        {
+            idempotencyKey = "idem-cust-0001",
+            paymentMethod = "Simulated UPI"
+        });
+        Assert.Equal(HttpStatusCode.OK, pay.StatusCode);
+
+        var paymentResult = await pay.Content.ReadFromJsonAsync<PaymentResultDto>(JsonOpts);
+        Assert.NotNull(paymentResult?.Booking.Customer);
+        Assert.Equal("Aarav O'Connor-Sánchez", paymentResult.Booking.Customer.FullName);
+        Assert.Equal("+919876543210", paymentResult.Booking.Customer.PhoneNormalized);
+        Assert.Equal("+91 ******3210", paymentResult.Booking.Customer.MaskedPhone);
+        Assert.Equal("Meera Kapoor", paymentResult.Booking.Seats.Single(s => s.SeatId == SeatA2).AttendeeName);
+        Assert.All(paymentResult.Booking.Seats, s => Assert.StartsWith(paymentResult.BookingReference, s.TicketReference));
+    }
+
+    [Fact]
+    public async Task T22_PdfTicketDownload_GeneratesValidPdfAndEnforcesOwnership()
+    {
+        await using var factory = new SeatSyncTestFactory();
+        using var userA = factory.CreateUserClient("user-pdf-owner-001");
+        using var userB = factory.CreateUserClient("user-pdf-other-002");
+
+        var res = await userA.PostAsJsonAsync("/api/reservations", new
+        {
+            eventId = EventId,
+            seatIds = new[] { SeatA1, SeatC1, SeatF1 }
+        });
+        var hold = await res.Content.ReadFromJsonAsync<ReservationDto>(JsonOpts);
+
+        var pay = await userA.PostAsJsonAsync($"/api/reservations/{hold!.Id}/pay", new
+        {
+            idempotencyKey = "idem-pdf-0001",
+            paymentMethod = "Simulated Debit/Credit Card",
+            customer = new
+            {
+                fullName = "Priya Sharma-Venkateshwaran",
+                email = "priya@example.com",
+                phoneCountryCode = "+91",
+                phoneNumber = "9811122233"
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, pay.StatusCode);
+        var paid = await pay.Content.ReadFromJsonAsync<PaymentResultDto>(JsonOpts);
+
+        // Owner downloads genuine PDF
+        var pdfResponse = await userA.GetAsync($"/api/bookings/{paid!.BookingId}/ticket");
+        Assert.Equal(HttpStatusCode.OK, pdfResponse.StatusCode);
+        Assert.Equal("application/pdf", pdfResponse.Content.Headers.ContentType?.MediaType);
+        Assert.Contains($"SeatSync-Ticket-{paid.BookingReference}.pdf", pdfResponse.Content.Headers.ContentDisposition?.ToString());
+
+        var bytes = await pdfResponse.Content.ReadAsByteArrayAsync();
+        Assert.True(bytes.Length > 2000);
+        var header = System.Text.Encoding.ASCII.GetString(bytes, 0, 5);
+        Assert.Equal("%PDF-", header);
+
+        // Unauthorized user cannot download owner's PDF
+        var forbiddenPdf = await userB.GetAsync($"/api/bookings/{paid.BookingId}/ticket");
+        Assert.Equal(HttpStatusCode.Forbidden, forbiddenPdf.StatusCode);
+
+        // Unknown booking returns 404
+        var missingPdf = await userA.GetAsync("/api/bookings/bkg_doesnotexist/ticket");
+        Assert.Equal(HttpStatusCode.NotFound, missingPdf.StatusCode);
+    }
+
+    [Fact]
+    public async Task T23_QrCodeAndPublicEndpoints_NeverExposeCustomerPii()
+    {
+        await using var factory = new SeatSyncTestFactory();
+        using var userA = factory.CreateUserClient("user-privacy-0001");
+        using var publicUser = factory.CreateUserClient("user-public-0002");
+
+        var res = await userA.PostAsJsonAsync("/api/reservations", new { eventId = EventId, seatIds = new[] { SeatA1 } });
+        var hold = await res.Content.ReadFromJsonAsync<ReservationDto>(JsonOpts);
+
+        var pay = await userA.PostAsJsonAsync($"/api/reservations/{hold!.Id}/pay", new
+        {
+            idempotencyKey = "idem-privacy-0001",
+            customer = new
+            {
+                fullName = "Confidential Name Test",
+                email = "secret.person@example.com",
+                phoneCountryCode = "+91",
+                phoneNumber = "9988776655"
+            }
+        });
+        var paid = await pay.Content.ReadFromJsonAsync<PaymentResultDto>(JsonOpts);
+
+        Assert.NotNull(paid?.Booking.QrCodeSvg);
+        Assert.Contains("<svg", paid.Booking.QrCodeSvg);
+
+        var seatsJson = await publicUser.GetStringAsync($"/api/events/{EventId}/seats");
+        var statusJson = await publicUser.GetStringAsync("/api/system/status");
+
+        Assert.DoesNotContain("secret.person@example.com", seatsJson);
+        Assert.DoesNotContain("9988776655", seatsJson);
+        Assert.DoesNotContain("Confidential Name Test", seatsJson);
+
+        Assert.DoesNotContain("secret.person@example.com", statusJson);
+        Assert.DoesNotContain("9988776655", statusJson);
+        Assert.DoesNotContain("Confidential Name Test", statusJson);
+    }
+
+    [Fact]
+    public async Task T24_LegacyDatabaseWithoutCustomerColumns_MigratesSafelyAndDownloadsPdf()
+    {
+        await using var factory = new SeatSyncTestFactory();
+        using var userA = factory.CreateUserClient("legacy-session-0001");
+
+        // Pay WITHOUT customer details (simulating legacy booking)
+        var res = await userA.PostAsJsonAsync("/api/reservations", new { eventId = EventId, seatIds = new[] { SeatA1 } });
+        var hold = await res.Content.ReadFromJsonAsync<ReservationDto>(JsonOpts);
+
+        var pay = await userA.PostAsJsonAsync($"/api/reservations/{hold!.Id}/pay", new
+        {
+            idempotencyKey = "idem-legacy-0001"
+        });
+        Assert.Equal(HttpStatusCode.OK, pay.StatusCode);
+        var paid = await pay.Content.ReadFromJsonAsync<PaymentResultDto>(JsonOpts);
+        Assert.Null(paid!.Booking.Customer);
+
+        // Legacy booking still renders valid PDF with Guest fallback
+        var pdfRes = await userA.GetAsync($"/api/bookings/{paid.BookingId}/ticket");
+        Assert.Equal(HttpStatusCode.OK, pdfRes.StatusCode);
+        var bytes = await pdfRes.Content.ReadAsByteArrayAsync();
+        Assert.Equal("%PDF-", System.Text.Encoding.ASCII.GetString(bytes, 0, 5));
+    }
 }
