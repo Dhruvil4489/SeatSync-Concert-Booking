@@ -2,18 +2,21 @@
 node_modules/
 **/node_modules/
 
-# Build outputs
+# Build & test outputs
 dist/
 build/
 bin/
 obj/
 **/bin/
 **/obj/
+TestResults/
+**/TestResults/
 
 # Local databases
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
@@ -21,7 +24,12 @@ obj/
 # Environment & secrets
 .env
 .env.local
+.env.*.local
 appsettings.Development.json
+
+# Logs
+*.log
+npm-debug.log*
 
 # IDE & OS
 .vs/
