@@ -1,0 +1,12 @@
+{
+  "name": "seat-sync-workspace",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node dev.mjs",
+    "start": "node dev.mjs",
+    "build": "npm --prefix seat-sync/frontend run build && dotnet build seat-sync/backend/SeatSync.Api.csproj",
+    "test": "dotnet test seat-sync/tests/SeatSync.Tests.csproj --verbosity normal"
+  }
+}
